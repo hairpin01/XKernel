@@ -8,7 +8,7 @@ PATCH_TARGET = "__full_load__"
 PATCH_NAME = "PremiumEmojiToExtraGramEverywhere"
 
 _PREMIUM_TAG_RE = re.compile(
-    r"<(?P<tag>tg-emoji|emoji)\b(?P<attrs>[^>]*)>(?P<inner>.*?)</(?P=tag)>",
+    r"<(?P<tag>tg-emoji|emoji)(?=[\s>])(?P<attrs>[^>]*)>(?P<inner>.*?)</(?P=tag)>",
     re.IGNORECASE | re.DOTALL,
 )
 _EMOJI_ID_RE = re.compile(
