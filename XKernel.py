@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 __kernel_meta__ = {
-    "class_name": "XKernel",   # class to instantiate
+    "class_name": "XPatchKernel",   # class to instantiate
     "entry": "run",         # async entry-point method
     "name":  "XPatchKernel",   # display label
     "version": "0.0.8",
