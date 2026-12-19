@@ -3170,6 +3170,10 @@ class XKernelInstaller(ModuleBase):
 
     @callback(ttl=600)
     async def on_refresh_mcmac_runtime(self, call) -> None:
+        # Telegram expires callback queries before slow downloads finish.
+        progress = self.strings("mcmac_refresh_loading")
+        await call.answer(progress)
+        await call.edit(f"{self.C['reload']} <b>{progress}</b>", buttons=[])
         try:
             ok = await self._refresh_mcmac_runtime()
         except Exception:
@@ -3177,15 +3181,12 @@ class XKernelInstaller(ModuleBase):
         pending = self._mcmac_status().get("restart_required")
         if ok and not pending:
             ok = self._apply_mcmac_from_config()
-        await call.answer(
-            self.strings(
-                ("mcmac_pending" if pending else "mcmac_refresh_ok")
-                if ok
-                else "mcmac_refresh_failed"
-            ),
-            alert=not ok,
-        )
         text, buttons = self._build_mcmac_settings_page()
+        # The settings page already shows the restart notice for staged updates.
+        if not (ok and pending):
+            icon = self.C["true" if ok else "warning"]
+            result = self.strings("mcmac_refresh_ok" if ok else "mcmac_refresh_failed")
+            text = f"{icon} <b>{result}</b>\n\n{text}"
         await call.edit(text, buttons=buttons)
 
     def _build_client_patch_page(self) -> tuple[str, list]:

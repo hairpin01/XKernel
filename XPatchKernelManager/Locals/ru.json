@@ -333,6 +333,7 @@
   "btn_mcmac_audit_denied": "Только запрещённые",
   "btn_mcmac_audit_blocked": "Только заблокированные",
   "btn_mcmac_audit_off": "Выключить audit",
+  "mcmac_refresh_loading": "Обновляю библиотеки MCMAC…",
   "mcmac_refresh_ok": "MCMAC libs обновлены",
   "mcmac_refresh_failed": "Не удалось обновить MCMAC libs",
   "mcmac_contexts": "Типы модулей:",

@@ -1044,6 +1044,33 @@ def test_extera_proxy_extra_features_open_mcmac_settings():
         asyncio.run(run())
 
 
+def test_mcmac_refresh_answers_before_download(tmp_path):
+    manager = make_manager(tmp_path)
+    call = Call()
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def download():
+        started.set()
+        await finish.wait()
+        raise TimeoutError
+
+    async def run():
+        manager._refresh_mcmac_runtime = download
+        task = asyncio.create_task(manager.on_refresh_mcmac_runtime(call))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        assert call.answers == [(manager.strings('mcmac_refresh_loading'), False)]
+        assert not call.edits[-1][1]
+        finish.set()
+        await task
+        assert len(call.answers) == 1
+        text, buttons = call.edits[-1]
+        assert manager.strings('mcmac_refresh_failed') in text
+        assert 'on_refresh_mcmac_runtime' in str(buttons)
+
+    asyncio.run(run())
+
+
 def test_mcmac_control_and_avc(tmp_path):
     manager = make_manager(tmp_path)
     kernel = manager.kernel

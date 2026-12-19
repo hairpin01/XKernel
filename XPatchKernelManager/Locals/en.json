@@ -333,6 +333,7 @@
   "btn_mcmac_audit_denied": "Denied only",
   "btn_mcmac_audit_blocked": "Blocked only",
   "btn_mcmac_audit_off": "Disable audit",
+  "mcmac_refresh_loading": "Updating MCMAC libraries…",
   "mcmac_refresh_ok": "MCMAC libs updated",
   "mcmac_refresh_failed": "Failed to update MCMAC libs",
   "mcmac_contexts": "Module types:",
