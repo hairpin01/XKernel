@@ -1,4 +1,15 @@
+# type: AnyKernelOneFile
+# from: standard
+# name: XPatchKernel
 from __future__ import annotations
+
+__kernel_meta__ = {
+    "class_name": "XKernel",   # class to instantiate
+    "entry": "run",         # async entry-point method
+    "name":  "XPatchKernel",   # display label
+    "version": "0.0.8",
+    "description": "XPatchKernel for mcub",
+}
 
 import asyncio
 import contextlib
@@ -9,8 +20,10 @@ import inspect
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 import traceback
 import urllib.request
@@ -24,6 +37,11 @@ except Exception:  # pragma: no cover - lets docs/tools import this file outside
 
     class CallInsecure(RuntimeError):
         pass
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from core.lib.types import Kernel as KernelTypes
 
 
 from .standard import Kernel as KernelBase
@@ -98,6 +116,8 @@ _XPATCH_STEALTH_PROTECTED_ATTRS = frozenset(
         "set_mcmac_permissive_type",
         "clear_mcmac_permissive_type",
         "clear_mcmac_audit",
+        "mcmac_audit_records",
+        "_configure_mcmac",
         "mcmac_status",
         "refresh_mcmac_runtime",
         "patch_system_modules",
@@ -189,7 +209,7 @@ class XPatchPatchManager:
     Sync and async callbacks are both supported.
     """
 
-    def __init__(self, kernel: Any, patches_dir: str | None = None) -> None:
+    def __init__(self, kernel: KernelTypes, patches_dir: str | None = None) -> None:
         self.kernel = kernel
         self.patches_dir = patches_dir or getattr(kernel, "PATCHES_DIR", "patches")
         self.loaded_patches: dict[str, ModuleType] = {}
@@ -1496,7 +1516,7 @@ class XPatchKernel(KernelBase):
         super().__init__()
 
         self._xpatch_base_version = self.VERSION
-        self._xpatch_kernel_version = (0, 0, 7)
+        self._xpatch_kernel_version = (0, 0, 8)
         self._xpatch_stealth_mode = False
         self._xpatch_safe_mode = self._detect_xpatch_safe_mode()
         self._xpatch_events_enabled = False
@@ -1532,6 +1552,8 @@ class XPatchKernel(KernelBase):
         self._xpatch_mcmac_available = False
         self._xpatch_mcmac_error = ""
         self._xpatch_mcmac_hooks_installed = False
+        self._xpatch_mcmac_pending = False
+        self._xpatch_mcmac_lock = asyncio.Lock()
         self._xpatch_system_module_patch_options: dict[str, bool] = {
             "man_extera": False,
             "man_mcmac": False,
@@ -2165,6 +2187,8 @@ class XPatchKernel(KernelBase):
             "set_mcmac_permissive_type",
             "clear_mcmac_permissive_type",
             "clear_mcmac_audit",
+            "mcmac_audit_records",
+            "_configure_mcmac",
             "mcmac_status",
             "refresh_mcmac_runtime",
         }
@@ -2539,6 +2563,60 @@ class XPatchKernel(KernelBase):
     async def _ensure_mcmac_runtime_libs(self, *, force: bool = False) -> bool:
         target_dir = self._mcmac_runtime_dir()
         target_dir.mkdir(parents=True, exist_ok=True)
+        current = target_dir / ".current"
+        if force or current.is_symlink():
+            if not force and all((current / name).is_file() for name in _MCMAC_FILES):
+                return True
+            # Publish a complete, import-tested generation, never a mix of files.
+            with tempfile.TemporaryDirectory(dir=target_dir) as tmp:
+                stage = Path(tmp) / "runtime"
+                stage.mkdir()
+                for name in _MCMAC_FILES:
+                    source = await self._download_mcmac_file(name)
+                    compile(source, name, "exec")
+                    (stage / name).write_text(source, encoding="utf-8")
+                probe = _MCMAC_PACKAGE_NAME + "_probe"
+                try:
+                    candidate = self._load_mcmac_hooks(stage, probe)
+                    candidate.MacEnforcer().status()
+                    for attr in (
+                        "install_hooks",
+                        "configure",
+                        "status",
+                        "set_module_type",
+                        "clear_module_type",
+                        "clear_audit",
+                    ):
+                        if not callable(getattr(candidate, attr, None)):
+                            raise RuntimeError(f"Missing MCMAC API: {attr}")
+                finally:
+                    for key in list(sys.modules):
+                        if key == probe or key.startswith(probe + "."):
+                            sys.modules.pop(key, None)
+                (stage / ".mcmac-generation").touch()
+                generation = target_dir / (".runtime-" + Path(tmp).name)
+                previous = current.resolve()
+                link = Path(tmp) / "current"
+                link.symlink_to(generation.name, target_is_directory=True)
+                stage.rename(generation)
+                try:
+                    link.replace(current)
+                except OSError:
+                    shutil.rmtree(generation, ignore_errors=True)
+                    raise
+                # Retain the previous version and any still in use until restart.
+                live = getattr(self._xpatch_mcmac_hooks, "__file__", None)
+                keep = {generation.resolve(), previous}
+                if live:
+                    keep.add(Path(live).resolve().parent)
+                for old in target_dir.glob(".runtime-tmp*"):
+                    if (
+                        not old.is_symlink()
+                        and old.resolve() not in keep
+                        and (old / ".mcmac-generation").is_file()
+                    ):
+                        shutil.rmtree(old, ignore_errors=True)
+            return True
         for file_name in _MCMAC_FILES:
             target = target_dir / file_name
             if target.exists() and not force:
@@ -2548,15 +2626,19 @@ class XPatchKernel(KernelBase):
                 continue
             source = await self._download_mcmac_file(file_name)
             target.write_text(source, encoding="utf-8")
-            self._xpatch_log(
-                "info", "[xpatch] MCMAC runtime file written: %s", target
-            )
+            self._xpatch_log("info", "[xpatch] MCMAC runtime file written: %s", target)
         return True
 
-    def _load_mcmac_hooks(self) -> Any:
-        package_dir = self._mcmac_runtime_dir()
+    def _load_mcmac_hooks(
+        self, package_dir=None, package_name=_MCMAC_PACKAGE_NAME
+    ) -> Any:
+        if package_dir is None:
+            package_dir = self._mcmac_runtime_dir()
+            current = package_dir / ".current"
+            if current.is_symlink():
+                package_dir = current.resolve(strict=True)
+                package_name += "_" + package_dir.name.removeprefix(".runtime-")
         init_file = package_dir / "__init__.py"
-        package_name = _MCMAC_PACKAGE_NAME
         self._xpatch_log("debug", "[xpatch] MCMAC runtime import from %s", package_dir)
         if package_name not in sys.modules:
             spec = importlib.util.spec_from_file_location(
@@ -2568,11 +2650,15 @@ class XPatchKernel(KernelBase):
                 raise RuntimeError("cannot build MCMAC import spec")
             module = importlib.util.module_from_spec(spec)
             sys.modules[package_name] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+                importlib.import_module(f"{package_name}.mac_hooks")
+            except Exception:
+                for key in list(sys.modules):
+                    if key == package_name or key.startswith(package_name + "."):
+                        sys.modules.pop(key, None)
+                raise
         hooks = importlib.import_module(f"{package_name}.mac_hooks")
-        self._xpatch_mcmac_hooks = hooks
-        self._xpatch_mcmac_available = True
-        self._xpatch_mcmac_error = ""
         self._xpatch_log("debug", "[xpatch] MCMAC hooks module loaded")
         return hooks
 
@@ -2584,8 +2670,17 @@ class XPatchKernel(KernelBase):
                 force_download,
             )
             await self._ensure_mcmac_runtime_libs(force=force_download)
+            if force_download and self._xpatch_mcmac_hooks_installed:
+                self._xpatch_mcmac_pending = True
+                self._xpatch_mcmac_error = ""
+                return True
+            if not self._xpatch_mcmac_hooks_installed:
+                self._xpatch_mcmac_enforcer = None
             hooks = self._load_mcmac_hooks()
             hooks.install_hooks(self)
+            if not self._xpatch_mcmac_hooks_installed:
+                raise RuntimeError("MCMAC hooks not installed")
+            self._xpatch_mcmac_hooks = hooks
             hooks.configure(
                 self,
                 enabled=self._xpatch_mcmac_enabled,
@@ -2603,57 +2698,42 @@ class XPatchKernel(KernelBase):
             )
             return True
         except Exception as exc:
-            self._xpatch_mcmac_available = False
             self._xpatch_mcmac_error = str(exc)
             self._xpatch_log("warning", "[xpatch] MCMAC bootstrap failed: %s", exc)
             return False
 
-    def set_mcmac_enabled(self, enabled: bool) -> bool:
-        self._xpatch_mcmac_enabled = bool(enabled)
-        self._xpatch_log(
-            "info", "[xpatch] MCMAC enabled=%s", self._xpatch_mcmac_enabled
-        )
+    def _configure_mcmac(self, key: str, value: Any) -> bool:
         hooks = self._xpatch_mcmac_hooks
-        if hooks is not None:
-            hooks.configure(
-                self,
-                enabled=self._xpatch_mcmac_enabled,
-                mode=self._xpatch_mcmac_mode,
-                audit_mode=self._xpatch_mcmac_audit_mode,
-            )
+        if not (
+            hooks
+            and self._xpatch_mcmac_available
+            and self._xpatch_mcmac_hooks_installed
+        ):
+            return False
+        try:
+            result = hooks.configure(self, **{key: value})
+            if result.get(key) != value:
+                return False
+        except Exception as exc:
+            self._xpatch_mcmac_error = str(exc)
+            return False
+        self._xpatch_log("info", f"[xpatch] MCMAC {key}=%s", value)
         return True
+
+    def set_mcmac_enabled(self, enabled: bool) -> bool:
+        return self._configure_mcmac("enabled", bool(enabled))
 
     def set_mcmac_mode(self, mode: str) -> bool:
         value = str(mode or "permissive").strip().casefold()
         if value not in {"permissive", "enforcing"}:
-            value = "permissive"
-        self._xpatch_mcmac_mode = value
-        self._xpatch_log("info", "[xpatch] MCMAC mode=%s", value)
-        hooks = self._xpatch_mcmac_hooks
-        if hooks is not None:
-            hooks.configure(
-                self,
-                enabled=self._xpatch_mcmac_enabled,
-                mode=self._xpatch_mcmac_mode,
-                audit_mode=self._xpatch_mcmac_audit_mode,
-            )
-        return True
+            return False
+        return self._configure_mcmac("mode", value)
 
     def set_mcmac_audit_mode(self, audit_mode: str) -> bool:
         value = str(audit_mode or "all").strip().casefold()
         if value not in {"all", "denied", "blocked", "off"}:
-            value = "all"
-        self._xpatch_mcmac_audit_mode = value
-        self._xpatch_log("info", "[xpatch] MCMAC audit_mode=%s", value)
-        hooks = self._xpatch_mcmac_hooks
-        if hooks is not None:
-            hooks.configure(
-                self,
-                enabled=self._xpatch_mcmac_enabled,
-                mode=self._xpatch_mcmac_mode,
-                audit_mode=self._xpatch_mcmac_audit_mode,
-            )
-        return True
+            return False
+        return self._configure_mcmac("audit_mode", value)
 
     def set_mcmac_module_type(self, module_name: str, security_type: str) -> bool:
         hooks = self._xpatch_mcmac_hooks
@@ -2673,7 +2753,9 @@ class XPatchKernel(KernelBase):
         if hooks is None:
             return False
         hooks.clear_module_type(self, module_name)
-        self._xpatch_log("info", "[xpatch] MCMAC module type cleared module=%s", module_name)
+        self._xpatch_log(
+            "info", "[xpatch] MCMAC module type cleared module=%s", module_name
+        )
         return True
 
     def mcmac_module_type(self, module_name: str) -> str:
@@ -2704,7 +2786,10 @@ class XPatchKernel(KernelBase):
             return False
         hooks.clear_object_type(self, obj_class, obj_name)
         self._xpatch_log(
-            "info", "[xpatch] MCMAC object type cleared class=%s object=%s", obj_class, obj_name
+            "info",
+            "[xpatch] MCMAC object type cleared class=%s object=%s",
+            obj_class,
+            obj_name,
         )
         return True
 
@@ -2734,7 +2819,9 @@ class XPatchKernel(KernelBase):
         if hooks is None:
             return False
         hooks.clear_permissive_type(self, security_type)
-        self._xpatch_log("info", "[xpatch] MCMAC permissive cleared type=%s", security_type)
+        self._xpatch_log(
+            "info", "[xpatch] MCMAC permissive cleared type=%s", security_type
+        )
         return True
 
     def clear_mcmac_audit(self) -> bool:
@@ -2744,6 +2831,26 @@ class XPatchKernel(KernelBase):
         hooks.clear_audit(self)
         self._xpatch_log("info", "[xpatch] MCMAC audit cleared")
         return True
+
+    def mcmac_audit_records(self) -> list[dict[str, Any]]:
+        enforcer = self._xpatch_mcmac_enforcer
+        if not enforcer:
+            return []
+        fields = (
+            "timestamp",
+            "module",
+            "decision",
+            "permissive",
+            "subject_type",
+            "target_type",
+            "obj_class",
+            "action",
+            "rule_source",
+        )
+        return [
+            {key: getattr(record, key, "") for key in fields}
+            for record in reversed(enforcer.audit[:])
+        ]
 
     def mcmac_status(self) -> dict[str, Any]:
         status = {
@@ -2759,10 +2866,21 @@ class XPatchKernel(KernelBase):
                 status.update(hooks.status(self))
             except Exception as exc:
                 status["error"] = str(exc)
+                status["available"] = False
+        status["available"] = bool(
+            status["available"]
+            and hooks
+            and self._xpatch_mcmac_available
+            and self._xpatch_mcmac_hooks_installed
+            and self._xpatch_mcmac_enforcer
+        )
+        status['enabled'] = bool(status['available'] and status['enabled'])
+        status['restart_required'] = self._xpatch_mcmac_pending
         return status
 
     async def refresh_mcmac_runtime(self) -> bool:
-        return await self._install_mcmac_hooks(force_download=True)
+        async with self._xpatch_mcmac_lock:
+            return await self._install_mcmac_hooks(force_download=True)
 
     def patch_system_modules(
         self,
@@ -3070,5 +3188,7 @@ class XPatchKernel(KernelBase):
         return None
 
 
-# Patch
+# Patch, если не поддерживает __kernel_meta__
 Kernel = XPatchKernel
+
+# 3000 строк....... чёт много. ладно, потом сделаю AnyKernelZip

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -36,6 +37,11 @@ class AuditRecord:
     target_type: str = ""
     rule_source: str = ""
     permissive: bool = False
+    timestamp: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).strftime(
+            "%Y-%m-%d %H:%M:%S UTC"
+        )
+    )
 
 
 class MacEnforcer:
@@ -158,9 +164,7 @@ class MacEnforcer:
             return
         self._log_allowed(record)
 
-    def set_type_permissive(
-        self, security_type: str, enabled: bool = True
-    ) -> None:
+    def set_type_permissive(self, security_type: str, enabled: bool = True) -> None:
         value = MacContext._security_type_value(security_type)
         if enabled:
             self.permissive_types.add(value)
@@ -179,7 +183,9 @@ class MacEnforcer:
 
     @staticmethod
     def _is_enforced(mode: str, subject_type: str, permissive_types: set[str]) -> bool:
-        return mode == EnforceMode.ENFORCING.value and subject_type not in permissive_types
+        return (
+            mode == EnforceMode.ENFORCING.value and subject_type not in permissive_types
+        )
 
     def _log_denied(self, record: AuditRecord) -> None:
         logger = getattr(self, "logger", None)
@@ -243,7 +249,9 @@ class MacEnforcer:
         )
         denied = rule is not None and rule.effect == Effect.DENY.value
         if denied:
-            permissive = not self._is_enforced(self.mode, subject, self.permissive_types)
+            permissive = not self._is_enforced(
+                self.mode, subject, self.permissive_types
+            )
             record = AuditRecord(
                 "denied",
                 module,

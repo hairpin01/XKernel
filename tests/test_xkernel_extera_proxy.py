@@ -581,6 +581,38 @@ def test_mcmac_runtime_libs_bootstrap_and_status():
     asyncio.run(run())
 
 
+def test_mcmac_staged_update_keeps_live_state(tmp_path):
+    Kernel, *_ = load_xkernel_with_proxy_stubs()
+    kernel = Kernel()
+    kernel._mcmac_runtime_dir = lambda: tmp_path
+    broken = False
+
+    async def download(name):
+        if broken and name == 'mac_hooks.py':
+            return 'invalid python!'
+        return (ROOT / 'lib/custom/XKernel' / name).read_text()
+
+    async def run():
+        nonlocal broken
+        kernel._download_mcmac_file = download
+        assert not kernel.set_mcmac_enabled(True)
+        assert await kernel._install_mcmac_hooks()
+        assert kernel.set_mcmac_enabled(True)
+        kernel._xpatch_mcmac_enforcer.check_access('Test', 'client', 'read', 'private')
+        row = kernel.mcmac_audit_records()[0]
+        assert row['timestamp'] and 'private' not in str(row)
+        assert await kernel.refresh_mcmac_runtime()
+        current = (tmp_path / '.current').resolve(strict=True)
+        assert kernel.mcmac_status()['restart_required']
+        broken = True
+        assert not await kernel.refresh_mcmac_runtime()
+        assert (tmp_path / '.current').resolve(strict=True) == current
+        assert kernel.mcmac_status()['enabled']
+        assert kernel.mcmac_audit_records()[0] == row
+
+    asyncio.run(run())
+
+
 def test_xkernel_hash_helpers_verify_remote_sha256_sources():
     Kernel, *_ = load_xkernel_with_proxy_stubs()
     source = "print('mcmac')\n"
@@ -671,6 +703,7 @@ def test_mcmac_admin_controls_are_protected_from_module_kernel_proxy():
         "set_mcmac_permissive_type",
         "clear_mcmac_permissive_type",
         "clear_mcmac_audit",
+        "mcmac_audit_records",
         "refresh_mcmac_runtime",
     }
 

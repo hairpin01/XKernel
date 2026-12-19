@@ -7,6 +7,7 @@ import hashlib
 import html
 import inspect
 import io
+import json
 import os
 import re
 import secrets
@@ -715,16 +716,51 @@ class XKernelInstaller(ModuleBase):
             result = await result
         return bool(result)
 
-    def _apply_mcmac_from_config(self) -> None:
-        self._set_runtime_mcmac_mode(
-            str(self._cfg("mcmac_mode", "permissive") or "permissive")
-        )
-        self._set_runtime_mcmac_audit_mode(
-            str(self._cfg("mcmac_audit_mode", "all") or "all")
-        )
-        for module_name, security_type in self._mcmac_module_types_config().items():
-            self._set_runtime_mcmac_module_type(module_name, security_type)
-        self._set_runtime_mcmac_enabled(bool(self._cfg("mcmac_enabled", False)))
+    def _apply_mcmac_from_config(self) -> bool:
+        try:
+            if not self._mcmac_status().get("available"):
+                return False
+            if not self._set_runtime_mcmac_mode(self._cfg("mcmac_mode", "permissive")):
+                return False
+            if not self._set_runtime_mcmac_audit_mode(
+                self._cfg("mcmac_audit_mode", "all")
+            ):
+                return False
+            for name, kind in self._mcmac_module_types_config().items():
+                if not self._set_runtime_mcmac_module_type(name, kind):
+                    return False
+            return self._set_runtime_mcmac_enabled(
+                bool(self._cfg("mcmac_enabled", False))
+            )
+        except Exception:
+            self.log.exception("MCMAC configuration failed")
+            return False
+
+    async def _change_mcmac(self, call, key, value, answer):
+        setter = getattr(self, "_set_runtime_mcmac_" + key)
+        status = self._mcmac_status()
+        config_key = "mcmac_" + key
+        previous = self._cfg(config_key, status.get(key))
+        try:
+            if not status.get("available") or not setter(value):
+                raise RuntimeError("MCMAC rejected setting")
+            actual = self._mcmac_status()
+            if not actual.get("available") or actual.get(key) != value:
+                raise RuntimeError("MCMAC setting not applied")
+            self.config[config_key] = value
+            await self._save_config()
+        except Exception:
+            self.log.exception("MCMAC change failed")
+            if status.get("available") and self._mcmac_status().get(key) != status.get(
+                key
+            ):
+                with contextlib.suppress(Exception):
+                    setter(status[key])
+            if self._cfg(config_key, previous) != previous:
+                self.config[config_key] = previous
+            await call.answer(self.strings("mcmac_failed"), alert=True)
+            return
+        await call.answer(answer)
 
     def _set_runtime_system_module_patches(self) -> bool:
         try:
@@ -1226,11 +1262,11 @@ class XKernelInstaller(ModuleBase):
         )
         text, buttons = self._build_main_page()
         ok, _ = await self.subinline.form(
-          event.chat_id, 
-          text,
-          buttons=buttons, 
-          ttl=600,
-          reply_to=getattr(event, "reply_to", None),
+            event.chat_id,
+            text,
+            buttons=buttons,
+            ttl=600,
+            reply_to=getattr(event, "reply_to", None),
         )
         if not ok:
             await self._edit(event, f"🚫 {self.strings('manager_open_failed')}")
@@ -2469,8 +2505,8 @@ class XKernelInstaller(ModuleBase):
         contexts = status.get("contexts") or {}
         if isinstance(contexts, dict) and contexts:
             contexts_text = ", ".join(
-                f"{html.escape(str(name))}:<code>{html.escape(str(kind))}</code>"
-                for name, kind in sorted(contexts.items())
+                f"{html.escape(str(kind))}: <code>{list(contexts.values()).count(kind)}</code>"
+                for kind in sorted(set(contexts.values()))
             )
         else:
             contexts_text = self.strings("none")
@@ -2490,6 +2526,21 @@ class XKernelInstaller(ModuleBase):
             f"{C['dir']} {self.strings('mcmac_path')} <code>{path}</code>\n"
             f"{C['menu']} {self.strings('mcmac_contexts')} {contexts_text}"
         )
+        if "audit_limit" in status:
+            text += f"\n{C['logs']} {self.strings('mcmac_buffer', size=status['audit_size'], limit=status['audit_limit'])}"
+        if status.get("restart_required"):
+            text += f"\n<blockquote>{C['reload']} {self.strings('mcmac_pending')}</blockquote>"
+        if any(
+            self._cfg("mcmac_" + k, v) != v
+            for k, v in [
+                ("enabled", enabled),
+                ("mode", mode),
+                ("audit_mode", audit_mode),
+            ]
+        ) or any(
+            contexts.get(n) != t for n, t in self._mcmac_module_types_config().items()
+        ):
+            text += f"\n<blockquote>{C['warning']} {self.strings('mcmac_mismatch')}</blockquote>"
         if not available:
             text += f"\n<blockquote>{C['warning']} {self.strings('mcmac_unavailable_warning')}</blockquote>"
         if error:
@@ -2509,6 +2560,13 @@ class XKernelInstaller(ModuleBase):
                         ttl=600,
                         style="success" if enabled else "danger",
                     )
+                ]
+            )
+        if available:
+            buttons.append(
+                [
+                    self._mac_button("mcmac_modules", "modules", icon="menu"),
+                    self._mac_button("mcmac_journal", "journal", icon="logs"),
                 ]
             )
         if available and enabled:
@@ -2568,6 +2626,296 @@ class XKernelInstaller(ModuleBase):
         )
         return text, buttons
 
+    def _mac_button(self, label, view, *, icon=None, style="primary", **state):
+        text = self.strings(label) if label else state.pop("caption")
+        if icon:
+            text = f"{self._clear_text(self.C[icon])} {text}"
+        return self.Button.inline(
+            text,
+            self.on_mcmac_control,
+            data=dict(state, view=view),
+            ttl=600,
+            style=style,
+        )
+
+    def _mac_modules(self, status):
+        modules = {}
+        for key, kind in [("loaded_modules", "standard"), ("system_modules", "system")]:
+            registry = self._kernel_attr(key, {}, protected=True)
+            if isinstance(registry, dict):
+                modules.update({str(name): kind for name in registry})
+        modules.update(status.get("contexts") or {})
+        return modules
+
+    def _mac_records(self, module="", decision="all"):
+        read = self._kernel_attr("mcmac_audit_records", protected=True)
+        if not callable(read):
+            raise RuntimeError("AVC API unavailable")
+        records = []
+        for row in read():
+            if module and row["module"] != module:
+                continue
+            denied = row["decision"] == "denied"
+            result = (
+                ("permissive" if row["permissive"] else "blocked")
+                if denied
+                else "allowed"
+            )
+            if (
+                decision == "blocked"
+                and result != "blocked"
+                or decision == "denied"
+                and not denied
+            ):
+                continue
+            # Never include object names, free-form reasons or request data.
+            records.append(
+                {
+                    k: str(row.get(k, "")).replace("\n", " ")[:80]
+                    for k in (
+                        "timestamp",
+                        "module",
+                        "subject_type",
+                        "target_type",
+                        "obj_class",
+                        "action",
+                    )
+                }
+                | {"result": result}
+            )
+        return records
+
+    def _mac_page(self, items, page, size, view, buttons, **state):
+        pages = max(1, (len(items) + size - 1) // size)
+        page = min(max(0, int(page)), pages - 1)
+        nav = [
+            self._mac_button(label, view, page=n, **state)
+            for label, n in [
+                ("btn_mcmac_prev_page", page - 1),
+                ("btn_mcmac_next_page", page + 1),
+            ]
+            if 0 <= n < pages
+        ]
+        if nav:
+            buttons.append(nav)
+        return items[page * size : (page + 1) * size], self.strings(
+            "mcmac_remove_module_type_page", page=page + 1, pages=pages
+        )
+
+    def _mac_module_page(self, status, module, page):
+        modules = self._mac_modules(status)
+        button = self._mac_button
+        buttons = []
+        text = f"{self.C['lock']} <b>{self.strings('mcmac_modules')}</b>\n\n<blockquote>{self.strings('mcmac_help')}</blockquote>"
+        if not module:
+            names, counter = self._mac_page(
+                sorted(modules, key=str.casefold), page, 8, "modules", buttons
+            )
+            text += f"\n{self.C['menu']} {counter} · {len(modules)}"
+            buttons[:0] = [
+                [
+                    button(
+                        None,
+                        "detail",
+                        caption=f"{name[:36]} · {modules[name]}",
+                        module=name,
+                        page=page,
+                    )
+                ]
+                for name in names
+            ]
+            buttons.append([button("btn_back", "settings", icon="back")])
+            return text, buttons
+        kind = modules[module]
+        text += (
+            f"\n\n<code>{html.escape(module)}</code> → <code>{html.escape(kind)}</code>"
+        )
+        if module not in status.get("contexts", {}):
+            text += f" ({self.strings('mcmac_inherited')})"
+        if callable(self._kernel_attr("mcmac_audit_records", protected=True)):
+            records = self._mac_records(module)
+            allowed = sum(r["result"] == "allowed" for r in records)
+            blocked = sum(r["result"] == "blocked" for r in records)
+            text += f"\n{self.C['logs']} {self.strings('mcmac_audit_stats',allowed=allowed,denied=len(records)-allowed,blocked=blocked,dropped='—')}"
+        for pair in [("trusted", "standard"), ("untrusted", "quarantine")]:
+            buttons.append(
+                [
+                    button(
+                        None,
+                        "assign",
+                        caption=("✅ " if t == kind else "") + t,
+                        style="success" if t == kind else "primary",
+                        module=module,
+                        page=page,
+                        kind=t,
+                    )
+                    for t in pair
+                ]
+            )
+        if module in status.get("contexts", {}):
+            buttons.append(
+                [
+                    button(
+                        "mcmac_reset",
+                        "assign",
+                        module=module,
+                        page=page,
+                        kind="",
+                        style="danger",
+                    )
+                ]
+            )
+        buttons.append(
+            [
+                button(
+                    "mcmac_journal", "journal", icon="logs", module=module, origin=page
+                )
+            ]
+        )
+        buttons.append([button("btn_back", "modules", icon="back", page=page)])
+        return text, buttons
+
+    def _mac_journal_page(self, records, state, page, confirm):
+        button = self._mac_button
+        module = state["module"]
+        text = f"{self.C['logs']} <b>{self.strings('mcmac_journal')}</b> · <code>{html.escape(module or '*')}</code>\n\n"
+        if confirm:
+            return text + self.strings("mcmac_confirm"), [
+                [button("mcmac_clear", "clear", style="danger", **state)],
+                [button("btn_back", "journal", icon="back", **state)],
+            ]
+        buttons = [
+            [
+                button(
+                    None,
+                    "journal",
+                    caption=mode,
+                    style="success" if mode == state["decision"] else "primary",
+                    **dict(state, decision=mode),
+                )
+                for mode in ("all", "denied", "blocked")
+            ]
+        ]
+        rows, counter = self._mac_page(records, page, 5, "journal", buttons, **state)
+        for row in rows:
+            line = "{timestamp} · {result}\n{module} · {subject_type} → {target_type}\n{obj_class}:{action}".format(
+                **row
+            )
+            text += f"<blockquote><code>{html.escape(line)}</code></blockquote>\n"
+        if not rows:
+            text += self.strings("mcmac_empty") + "\n"
+        text += f"{self.C['menu']} {counter} · {len(records)}"
+        buttons.append(
+            [button("mcmac_update", "journal", icon="reload", page=page, **state)]
+        )
+        if records:
+            buttons.append([button("mcmac_export", "export", icon="diskette", **state)])
+            if not module:
+                buttons.append(
+                    [button("mcmac_clear", "confirm", style="danger", **state)]
+                )
+        buttons.append(
+            [
+                button(
+                    "btn_back",
+                    "detail" if module else "settings",
+                    icon="back",
+                    module=module,
+                    page=state["origin"],
+                )
+            ]
+        )
+        return text, buttons
+
+    @callback(ttl=600)
+    async def on_mcmac_control(self, call, data=None):
+        try:
+            view = data["view"]
+            module = data.get("module", "")
+            page = int(data.get("page", 0))
+            status = self._mcmac_status()
+            if view == "settings" or not status.get("available"):
+                return await self.on_mcmac_settings_menu(call)
+            if view in ("modules", "detail", "assign"):
+                if view == "assign":
+                    kind = data["kind"]
+                    if module not in self._mac_modules(status) or kind not in (
+                        "",
+                        "trusted",
+                        "standard",
+                        "untrusted",
+                        "quarantine",
+                    ):
+                        raise ValueError("Invalid module selection")
+                    if not await self._change_mcmac_type(module, kind):
+                        raise RuntimeError("Context change failed")
+                    status = self._mcmac_status()
+                    if module not in self._mac_modules(status):
+                        module = ""
+                text, buttons = self._mac_module_page(status, module, page)
+            else:
+                state = dict(
+                    module=module,
+                    decision=data.get("decision", "all"),
+                    origin=data.get("origin", 0),
+                )
+                if view == "clear" and not module:
+                    if not self._kernel_attr("clear_mcmac_audit", protected=True)():
+                        raise RuntimeError("Clear failed")
+                records = self._mac_records(module, state["decision"])
+                if view == "export":
+                    payload = io.BytesIO(
+                        json.dumps(records, ensure_ascii=False, indent=2).encode()
+                    )
+                    payload.name = "mcmac-avc.json"
+                    await self._user_client().send_file(
+                        "me", file=payload, force_document=True
+                    )
+                    return await call.answer(self.strings("mcmac_sent"))
+                text, buttons = self._mac_journal_page(
+                    records, state, page, view == "confirm"
+                )
+        except Exception:
+            self.log.exception("MCMAC control failed")
+            return await call.answer(self.strings("mcmac_failed"), alert=True)
+        await call.edit(text, buttons=buttons)
+
+    async def _change_mcmac_type(self, module, kind):
+        saved = self._mcmac_module_types_config()
+        status = self._mcmac_status()
+        if not status.get("available"):
+            return False
+        previous = status.get("contexts", {}).get(module)
+
+        def apply(value):
+            return (
+                self._set_runtime_mcmac_module_type(module, value)
+                if value
+                else self._clear_runtime_mcmac_module_type(module)
+            )
+
+        try:
+            if not apply(kind):
+                return False
+            actual = self._mcmac_status()
+            if not actual.get("available") or actual.get("contexts", {}).get(
+                module
+            ) != (kind or None):
+                raise RuntimeError("MCMAC context not applied")
+            updated = saved.copy()
+            if kind:
+                updated[module] = kind
+            else:
+                updated.pop(module, None)
+            await self._save_mcmac_module_types_config(updated)
+            return True
+        except Exception:
+            self.log.exception("MCMAC context change failed")
+            self.config["mcmac_module_types"] = saved
+            with contextlib.suppress(Exception):
+                apply(previous)
+            return False
+
     def _build_mcmac_audit_mode_page(self) -> tuple[str, list]:
         C = self.C
         status = self._mcmac_status()
@@ -2624,9 +2972,7 @@ class XKernelInstaller(ModuleBase):
                     overrides.setdefault(module, value)
         return dict(sorted(overrides.items(), key=lambda item: item[0].casefold()))
 
-    def _build_mcmac_module_type_remove_page(
-        self, page: int = 0
-    ) -> tuple[str, list]:
+    def _build_mcmac_module_type_remove_page(self, page: int = 0) -> tuple[str, list]:
         C = self.C
         page_size = 8
         overrides = self._mcmac_module_type_overrides()
@@ -2715,29 +3061,24 @@ class XKernelInstaller(ModuleBase):
 
     @callback(ttl=600)
     async def on_toggle_mcmac_enabled(self, call) -> None:
-        new_value = not bool(self._cfg("mcmac_enabled", False))
-        self.config["mcmac_enabled"] = new_value
-        ok = self._set_runtime_mcmac_enabled(new_value)
-        await self._save_config()
-        await call.answer(
+        new_value = not self._mcmac_status().get("enabled")
+        await self._change_mcmac(
+            call,
+            "enabled",
+            new_value,
             self.strings(
                 "mcmac_enabled_answer" if new_value else "mcmac_disabled_answer"
             ),
-            alert=not ok,
         )
         text, buttons = self._build_mcmac_settings_page()
         await call.edit(text, buttons=buttons)
 
     @callback(ttl=600)
     async def on_toggle_mcmac_mode(self, call) -> None:
-        current = str(self._cfg("mcmac_mode", "permissive") or "permissive")
+        current = self._mcmac_status().get("mode")
         new_mode = "enforcing" if current != "enforcing" else "permissive"
-        self.config["mcmac_mode"] = new_mode
-        ok = self._set_runtime_mcmac_mode(new_mode)
-        await self._save_config()
-        await call.answer(
-            self.strings("mcmac_mode_answer", mode=new_mode),
-            alert=not ok,
+        await self._change_mcmac(
+            call, "mode", new_mode, self.strings("mcmac_mode_answer", mode=new_mode)
         )
         text, buttons = self._build_mcmac_settings_page()
         await call.edit(text, buttons=buttons)
@@ -2753,12 +3094,11 @@ class XKernelInstaller(ModuleBase):
         audit_mode = str(data or "all").strip().casefold()
         if audit_mode not in {"all", "denied", "blocked", "off"}:
             audit_mode = "all"
-        self.config["mcmac_audit_mode"] = audit_mode
-        ok = self._set_runtime_mcmac_audit_mode(audit_mode)
-        await self._save_config()
-        await call.answer(
+        await self._change_mcmac(
+            call,
+            "audit_mode",
+            audit_mode,
             self.strings("mcmac_audit_mode_answer", mode=audit_mode),
-            alert=not ok,
         )
         text, buttons = self._build_mcmac_audit_mode_page()
         await call.edit(text, buttons=buttons)
@@ -2783,11 +3123,7 @@ class XKernelInstaller(ModuleBase):
         }:
             await self._edit(event, f"🚫 {self.strings('mcmac_module_type_invalid')}")
             return
-        ok = self._set_runtime_mcmac_module_type(module_name, security_type)
-        if ok:
-            module_types = self._mcmac_module_types_config()
-            module_types[module_name] = security_type
-            await self._save_mcmac_module_types_config(module_types)
+        ok = await self._change_mcmac_type(module_name, security_type)
         await self._refresh_mcmac_settings_event()
         await self._edit(
             event,
@@ -2800,9 +3136,7 @@ class XKernelInstaller(ModuleBase):
         )
 
     @callback(ttl=600)
-    async def on_mcmac_module_type_remove_menu(
-        self, call, data: Any = None
-    ) -> None:
+    async def on_mcmac_module_type_remove_menu(self, call, data: Any = None) -> None:
         self._mcmac_settings_event = call
         try:
             page = int(data or 0)
@@ -2812,9 +3146,7 @@ class XKernelInstaller(ModuleBase):
         await call.edit(text, buttons=buttons)
 
     @callback(ttl=600)
-    async def on_mcmac_module_type_remove_choice(
-        self, call, data: Any = None
-    ) -> None:
+    async def on_mcmac_module_type_remove_choice(self, call, data: Any = None) -> None:
         if isinstance(data, dict):
             module_name = str(data.get("module") or "").strip()
             page = int(data.get("page") or 0)
@@ -2824,11 +3156,7 @@ class XKernelInstaller(ModuleBase):
         if not module_name:
             await call.answer(self.strings("mcmac_module_type_invalid"), alert=True)
             return
-        ok = self._clear_runtime_mcmac_module_type(module_name)
-        if ok:
-            module_types = self._mcmac_module_types_config()
-            module_types.pop(module_name, None)
-            await self._save_mcmac_module_types_config(module_types)
+        ok = await self._change_mcmac_type(module_name, "")
         await call.answer(
             self._clear_text(
                 self.strings("mcmac_module_type_removed", module=module_name)
@@ -2842,11 +3170,19 @@ class XKernelInstaller(ModuleBase):
 
     @callback(ttl=600)
     async def on_refresh_mcmac_runtime(self, call) -> None:
-        ok = await self._refresh_mcmac_runtime()
-        if ok:
-            self._apply_mcmac_from_config()
+        try:
+            ok = await self._refresh_mcmac_runtime()
+        except Exception:
+            ok = False
+        pending = self._mcmac_status().get("restart_required")
+        if ok and not pending:
+            ok = self._apply_mcmac_from_config()
         await call.answer(
-            self.strings("mcmac_refresh_ok" if ok else "mcmac_refresh_failed"),
+            self.strings(
+                ("mcmac_pending" if pending else "mcmac_refresh_ok")
+                if ok
+                else "mcmac_refresh_failed"
+            ),
             alert=not ok,
         )
         text, buttons = self._build_mcmac_settings_page()

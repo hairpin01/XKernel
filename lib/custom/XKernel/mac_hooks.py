@@ -145,6 +145,18 @@ def install_hooks(kernel: Any) -> dict[str, Any]:
     original_get_module_client = getattr(kernel_proxy, "get_module_client", None)
     original_wrap_event = getattr(kernel_proxy, "wrap_event_for_module", None)
 
+    if not all(
+        map(
+            callable,
+            (
+                original_get_module_kernel,
+                original_get_module_client,
+                original_wrap_event,
+            ),
+        )
+    ):
+        raise RuntimeError("Incomplete MCUB kernel_proxy API")
+
     if callable(original_get_module_kernel):
 
         def get_module_kernel_with_mcmac(

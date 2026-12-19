@@ -1044,6 +1044,46 @@ def test_extera_proxy_extra_features_open_mcmac_settings():
         asyncio.run(run())
 
 
+def test_mcmac_control_and_avc(tmp_path):
+    manager = make_manager(tmp_path)
+    kernel = manager.kernel
+    kernel.loaded_modules = {f'Mod{i}': object() for i in range(10)}
+    contexts = {}
+    kernel.mcmac_status = lambda: dict(available=True, enabled=False, contexts=contexts)
+    kernel.set_mcmac_enabled = lambda value: False
+    kernel.set_mcmac_module_type = lambda name, kind: bool(contexts.setdefault(name, kind))
+    kernel.clear_mcmac_module_type = lambda name: bool(contexts.pop(name))
+    records = [dict(module='Mod9', decision='denied', permissive=False,
+                    action='<send>', obj_name='private'),
+               dict(module='Mod9', decision='denied', permissive=True),
+               dict(module='Mod1', decision='allowed', permissive=False)]
+    kernel.mcmac_audit_records = lambda: records
+    kernel.clear_mcmac_audit = lambda: records.clear() is None
+    call = Call()
+
+    async def run():
+        await manager.on_toggle_mcmac_enabled(call)
+        assert call.answers[-1][1] and not manager._cfg('mcmac_enabled', False)
+        control = manager.on_mcmac_control
+        await control(call, dict(view='modules', page=1))
+        assert 'Mod9' in str(call.edits[-1][1])
+        await control(call, dict(view='assign', module='Mod9', kind='untrusted'))
+        assert manager.config['mcmac_module_types'] == {'Mod9': 'untrusted'}
+        assert 'untrusted' in call.edits[-1][0]
+        await control(call, dict(view='journal', module='Mod9', decision='blocked'))
+        text = call.edits[-1][0]
+        assert '&lt;send&gt;' in text and 'private' not in text
+        assert 'permissive' not in text and 'Mod1' not in text
+        await control(call, dict(view='assign', module='Mod9', kind=''))
+        assert not manager.config['mcmac_module_types']
+        await control(call, dict(view='confirm'))
+        assert len(records) == 3
+        await control(call, dict(view='clear'))
+        assert not records
+
+    asyncio.run(run())
+
+
 def test_mcmac_settings_hides_actions_when_unavailable():
     with tempfile.TemporaryDirectory() as td:
         manager = make_manager(Path(td))
