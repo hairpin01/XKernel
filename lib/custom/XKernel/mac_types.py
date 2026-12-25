@@ -21,6 +21,15 @@ class ObjectClass(str, Enum):
     SUBPROCESS = "subprocess"
     NETWORK = "network"
     FILESYSTEM = "fs"
+    COMMAND = "command"
+    GUEST_COMMAND = "guest_command"
+    WATCHER = "watcher"
+    EVENT = "event"
+    LOOP = "loop"
+    CALLBACK = "callback"
+    INLINE_QUERY = "inline_query"
+    MODULE_LOOKUP = "module_lookup"
+    MODULE_DB = "module_db"
     INLINE = "inline"
     CONFIG_DB = "config_db"
     MODULE_LOAD = "module_load"
@@ -32,6 +41,10 @@ class Action(str, Enum):
     EXECUTE = "execute"
     CONNECT = "connect"
     REGISTER = "register"
+    RECEIVE = "receive"
+    CREATE = "create"
+    UPDATE = "update"
+    DELETE = "delete"
 
 
 class Effect(str, Enum):

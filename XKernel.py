@@ -62,6 +62,7 @@ _MCMAC_FILES = (
     "mac_policy.py",
     "mac_context.py",
     "mac_enforcer.py",
+    "mac_mcub.py",
     "mac_hooks.py",
 )
 _XKERNEL_RAW_ROOT = "https://raw.githubusercontent.com/hairpin01/XKernel/refs/heads/main"

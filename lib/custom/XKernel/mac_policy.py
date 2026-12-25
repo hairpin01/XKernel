@@ -21,7 +21,11 @@ class PolicyStore:
         )
 
     def add_rule(self, rule: PolicyRule, *, before_default_allow: bool = True) -> None:
-        if before_default_allow and self.rules and self._is_default_allow(self.rules[-1]):
+        if (
+            before_default_allow
+            and self.rules
+            and self._is_default_allow(self.rules[-1])
+        ):
             self.rules.insert(len(self.rules) - 1, rule)
             return
         self.rules.append(rule)
@@ -171,6 +175,40 @@ class PolicyStore:
                 "*",
                 Effect.DENY.value,
             ),
+            *[
+                PolicyRule(
+                    "untrusted",
+                    cls.value,
+                    "*",
+                    "*",
+                    "deny",
+                    reason="restricted module operation",
+                )
+                for cls in (
+                    ObjectClass.GUEST_COMMAND,
+                    ObjectClass.WATCHER,
+                    ObjectClass.EVENT,
+                    ObjectClass.LOOP,
+                    ObjectClass.CALLBACK,
+                    ObjectClass.INLINE_QUERY,
+                    ObjectClass.INLINE,
+                    ObjectClass.MODULE_LOOKUP,
+                )
+            ],
+            *[
+                PolicyRule(
+                    "untrusted",
+                    cls.value,
+                    action,
+                    "*",
+                    "deny",
+                    reason="read-only storage",
+                )
+                for cls in (ObjectClass.MODULE_DB, ObjectClass.CONFIG_DB)
+                for action in ("write", "delete", "update", "create")
+            ],
+            PolicyRule("standard", "event", "*", "event.raw", "deny"),
+            PolicyRule("standard", "module_load", "*", "*", "deny"),
             PolicyRule("*", "*", "*", "*", Effect.ALLOW.value),
         ]
 

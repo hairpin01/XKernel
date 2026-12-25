@@ -14,6 +14,7 @@ MODULES=(
   "mac_policy:lib/custom/XKernel/mac_policy.py"
   "mac_context:lib/custom/XKernel/mac_context.py"
   "mac_enforcer:lib/custom/XKernel/mac_enforcer.py"
+  "mac_mcub:lib/custom/XKernel/mac_mcub.py"
   "mac_hooks:lib/custom/XKernel/mac_hooks.py"
 )
 

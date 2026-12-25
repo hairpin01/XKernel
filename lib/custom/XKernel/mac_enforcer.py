@@ -62,6 +62,7 @@ class MacEnforcer:
         self.logger = logger
         self.context = MacContext()
         self.policy = PolicyStore()
+        self.system_modules = {}
         self.permissive_types: set[str] = set()
         self.audit: list[AuditRecord] = []
 
@@ -230,8 +231,15 @@ class MacEnforcer:
             pass
 
     def check_access(
-        self, module_name: str, obj_class: str, action: str, obj_name: str = "*"
+        self,
+        module_name: str,
+        obj_class: str,
+        action: str,
+        obj_name: str = "*",
+        *,
+        delivery: bool = False,
     ) -> bool:
+        """For delivery gates return the effective decision instead of raising."""
         if not self.enabled:
             return True
         module = str(module_name)
@@ -239,6 +247,8 @@ class MacEnforcer:
         action_value = str(action)
         obj_name_value = str(obj_name)
         subject = self.context.get_type(module)
+        if module in self.system_modules and not self.context.has_type(module):
+            subject = "system"
         target = self.context.get_object_type(obj_class_value, obj_name_value)
         rule = self.policy.match(
             subject,
@@ -265,6 +275,8 @@ class MacEnforcer:
                 permissive,
             )
             self._record_audit(record)
+            if delivery:
+                return permissive
             if not permissive:
                 try:
                     from core.lib.loader.kernel_proxy import CallInsecure

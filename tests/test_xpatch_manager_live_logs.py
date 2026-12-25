@@ -299,6 +299,7 @@ def test_repository_hash_files_exist_for_verified_downloads():
         "mac_policy": ROOT / "lib/custom/XKernel/mac_policy.py",
         "mac_context": ROOT / "lib/custom/XKernel/mac_context.py",
         "mac_enforcer": ROOT / "lib/custom/XKernel/mac_enforcer.py",
+        "mac_mcub": ROOT / "lib/custom/XKernel/mac_mcub.py",
         "mac_hooks": ROOT / "lib/custom/XKernel/mac_hooks.py",
     }
 

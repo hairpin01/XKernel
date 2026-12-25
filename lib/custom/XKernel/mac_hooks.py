@@ -5,6 +5,7 @@ from typing import Any
 
 from .mac_enforcer import AuditMode, EnforceMode, MacEnforcer
 from .mac_types import Action, ObjectClass
+from .mac_mcub import install_mcub
 
 _TG_METHOD_CLASS = {
     "send_message": ObjectClass.TG_SEND.value,
@@ -16,6 +17,51 @@ _TG_METHOD_CLASS = {
     "edit_permissions": ObjectClass.TG_ADMIN.value,
     "edit_admin": ObjectClass.TG_ADMIN.value,
     "edit_profile": ObjectClass.TG_ACCOUNT.value,
+    "pin_message": ObjectClass.TG_ADMIN.value,
+    "unpin_message": ObjectClass.TG_ADMIN.value,
+    "delete_dialog": ObjectClass.TG_DELETE.value,
+    "download_media": ObjectClass.NETWORK.value,
+    "download_file": ObjectClass.NETWORK.value,
+}
+
+# Only intercept known event operations. Other attributes (including text,
+# regex matches and helper methods) retain their original semantics.
+_EVENT_METHODS = {
+    ObjectClass.TG_SEND: (
+        "reply",
+        "respond",
+        "edit",
+        "forward_to",
+        "react",
+        "send",
+        "send_file",
+    ),
+    ObjectClass.TG_DELETE: ("delete",),
+    ObjectClass.TG_ADMIN: (
+        "pin",
+        "unpin",
+        "kick",
+        "ban",
+        "unban",
+        "restrict",
+        "promote",
+    ),
+    ObjectClass.INLINE: ("answer", "click"),
+    ObjectClass.NETWORK: (
+        "download_media",
+        "get_reply_message",
+        "get_message",
+        "get_sender",
+        "get_chat",
+        "get_input_sender",
+        "get_input_chat",
+        "get_buttons",
+        "reload",
+        "mark_read",
+    ),
+}
+_EVENT_METHOD_CLASS = {
+    name: cls.value for cls, methods in _EVENT_METHODS.items() for name in methods
 }
 
 
@@ -157,6 +203,8 @@ def install_hooks(kernel: Any) -> dict[str, Any]:
     ):
         raise RuntimeError("Incomplete MCUB kernel_proxy API")
 
+    install_mcub(kernel, kernel_proxy, enforcer)
+
     if callable(original_get_module_kernel):
 
         def get_module_kernel_with_mcmac(
@@ -200,12 +248,10 @@ def install_hooks(kernel: Any) -> dict[str, Any]:
         def wrap_event_with_mcmac(event: Any, module_name: str, k: Any) -> Any:
             if k is not kernel:
                 return original_wrap_event(event, module_name, k)
-            enforcer.check_access(
-                module_name,
-                ObjectClass.INLINE.value,
-                Action.EXECUTE.value,
-                "handler",
-            )
+            # Delivery is classified by MCUB before the shared event adapter.
+            # Keep a quarantine gate for direct and legacy adapter calls.
+            if enforcer.context.get_type(module_name) == "quarantine":
+                enforcer.check_access(module_name, "event", "receive", "handler")
             wrapped = original_wrap_event(event, module_name, k)
             return _MacEventProxy(wrapped, enforcer, module_name)
 
@@ -222,6 +268,8 @@ def _patch_imported_aliases(kernel_proxy: Any) -> None:
         "get_module_kernel": getattr(kernel_proxy, "get_module_kernel", None),
         "get_module_client": getattr(kernel_proxy, "get_module_client", None),
         "wrap_event_for_module": getattr(kernel_proxy, "wrap_event_for_module", None),
+        "get_module_db": getattr(kernel_proxy, "get_module_db", None),
+        "get_module_config": getattr(kernel_proxy, "get_module_config", None),
     }
     originals = {
         name: getattr(wrapper, "__xpatch_mcmac_original__", None)
@@ -236,6 +284,8 @@ def _patch_imported_aliases(kernel_proxy: Any) -> None:
                 continue
             current = getattr(module, attr_name, None)
             original = originals.get(attr_name)
+            if original is None:
+                continue
             if (
                 current is original
                 or getattr(current, "__xpatch_mcmac_original__", None) is original
@@ -286,5 +336,42 @@ class _MacEventProxy:
         object.__setattr__(self, "_enforcer", enforcer)
         object.__setattr__(self, "_module_name", module_name)
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        """Preserve callability of callable event adapters.
+
+        Some runtimes use a callable as the event value (for example, a
+        callback wrapper) rather than exposing only methods on an event
+        instance.  Returning a proxy must not change that interface.
+        """
+        event = object.__getattribute__(self, "_event")
+        if not callable(event):
+            raise TypeError(f"{type(event).__name__!s} object is not callable")
+        return event(*args, **kwargs)
+
     def __getattr__(self, name: str) -> Any:
-        return getattr(object.__getattribute__(self, "_event"), name)
+        attr = getattr(object.__getattribute__(self, "_event"), name)
+        enforcer = object.__getattribute__(self, "_enforcer")
+        module = object.__getattribute__(self, "_module_name")
+        if (
+            name == "client"
+            and attr is not None
+            and not isinstance(attr, _MacClientProxy)
+        ):
+            return _MacClientProxy(attr, enforcer, module)
+        if name == "message" and not isinstance(attr, (str, bytes, _MacEventProxy)):
+            if callable(getattr(attr, "reply", None)) or callable(
+                getattr(attr, "delete", None)
+            ):
+                return _MacEventProxy(attr, enforcer, module)
+        obj_class = _EVENT_METHOD_CLASS.get(name)
+        if obj_class is None or not callable(attr):
+            return attr
+
+        def checked_event_method(*args: Any, **kwargs: Any) -> Any:
+            # Check on invocation, not lookup: policy can change between calls.
+            enforcer.check_access(
+                module, obj_class, Action.EXECUTE.value, f"event.{name}"
+            )
+            return attr(*args, **kwargs)
+
+        return checked_event_method

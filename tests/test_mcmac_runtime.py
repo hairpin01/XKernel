@@ -356,6 +356,68 @@ def test_mac_enforcer_records_avc_context_and_permissive_domains():
     assert enforcer.is_type_permissive(SecurityType.UNTRUSTED.value) is False
 
 
+@pytest.mark.parametrize(
+    "method,category",
+    [
+        ("reply", "tg_send"),
+        ("respond", "tg_send"),
+        ("edit", "tg_send"),
+        ("forward_to", "tg_send"),
+        ("delete", "tg_delete"),
+        ("pin", "tg_admin"),
+        ("unpin", "tg_admin"),
+        ("answer", "inline"),
+        ("click", "inline"),
+        ("download_media", "network"),
+        ("get_reply_message", "network"),
+    ],
+)
+def test_event_operations_check_at_call_time(method, category):
+    from types import SimpleNamespace
+
+    calls = []
+    event = SimpleNamespace(message="plain text")
+    setattr(event, method, lambda **kw: calls.append(kw) or 42)
+    mac = mac_hooks.MacEnforcer(enabled=True, mode="enforcing")
+    proxy = mac_hooks._MacEventProxy(event, mac, "Demo")
+    assert proxy.message == "plain text"
+    op = getattr(proxy, method)
+    mac.context.set_type("Demo", "quarantine")
+    with pytest.raises(RuntimeError):
+        op(text="private")
+    assert not calls
+    record = mac.audit[-1]
+    assert (record.obj_class, record.obj_name) == (category, "event." + method)
+    assert "private" not in repr(record)
+    mac.configure(mode="permissive")
+    assert op(text="private") == 42
+    assert calls == [{"text": "private"}] and mac.audit[-1].permissive
+
+
+def test_event_nested_message_and_client():
+    import asyncio
+    from types import SimpleNamespace
+
+    async def reply(text):
+        return text
+
+    event = SimpleNamespace(
+        message=SimpleNamespace(reply=reply, pin=lambda: None),
+        client=SimpleNamespace(pin_message=lambda: None),
+    )
+    mac = mac_hooks.MacEnforcer(enabled=True, mode="enforcing")
+    proxy = mac_hooks._MacEventProxy(event, mac, "Demo")
+    assert asyncio.run(proxy.message.reply("hello")) == "hello"
+    with pytest.raises(RuntimeError):
+        proxy.message.pin()
+    with pytest.raises(RuntimeError):
+        proxy.client.pin_message()
+    assert [r.module for r in mac.audit] == ["Demo"] * 3
+    mac.configure(enabled=False)
+    assert proxy.message.pin() is None
+    assert len(mac.audit) == 3
+
+
 def test_mac_hooks_expose_selinux_like_runtime_controls():
     kernel = type(
         "Kernel",
